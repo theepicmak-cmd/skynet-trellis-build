@@ -1,0 +1,72 @@
+name: Skynet Vulkan build
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Fetch upstream TRELLIS.cpp and pinned GGML
+        uses: actions/checkout@v4
+        with:
+          repository: pwilkin/trellis.cpp
+          ref: v0.8.1
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: 1.4.309.0
+          install_runtime: true
+
+      - name: Install matching SPIR-V headers
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch vulkan-sdk-1.4.309.0 https://github.com/KhronosGroup/SPIRV-Headers.git spirv-headers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S spirv-headers -B spirv-build -G Ninja "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP/spirv-headers-install"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build spirv-build --target install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Vulkan CLI with baseline x64 CPU code
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_PREFIX_PATH=$env:RUNNER_TEMP/spirv-headers-install" `
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DGGML_VULKAN=ON `
+            -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_AVX=OFF `
+            -DGGML_AVX2=OFF -DGGML_AVX512=OFF -DGGML_AVX_VNNI=OFF `
+            -DGGML_BMI2=OFF -DGGML_LLAMAFILE=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Select-String -Path build/compile_commands.json -Pattern '(/arch:AVX|-mavx|-march=native)' -Quiet) {
+            throw 'Unexpected AVX or native-CPU compiler flag'
+          }
+          cmake --build build --target trellis-cli --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check and package matching runtime files
+        shell: pwsh
+        run: |
+          .\build\trellis-cli.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item build/trellis-cli.exe, build/*.dll -Destination dist
+          foreach ($name in 'ggml-cpu.dll','ggml-vulkan.dll') {
+            if (-not (Test-Path "dist/$name")) { throw "Missing $name" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trellis-vulkan-fx8350
+          path: dist/
+          if-no-files-found: error
